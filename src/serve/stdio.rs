@@ -68,12 +68,22 @@ pub async fn run_stdio(mut config: Config, filter: InstanceFilter) -> Result<()>
 
     let pool = if resolved_audit.writes_to_file() {
         crate::db::create_pool(&config.audit).unwrap_or_else(|e| {
-            tracing::warn!(error = format!("{e:#}"), "failed to create db pool");
-            Arc::new(crate::db::DbPool::disabled())
+            // Error, not warn: the proxy goes on serving with no audit trail
+            // and no tool cache. There is no `/health` on this transport, so
+            // the log line is the only notice an operator gets.
+            let reason = format!("{e:#}");
+            tracing::error!(
+                error = %reason,
+                "audit store unavailable — serving without a persisted audit trail"
+            );
+            Arc::new(crate::db::DbPool::failed(reason))
         })
     } else {
         Arc::new(crate::db::DbPool::disabled())
     };
+    // Nothing else repacks the shared store, and `serve` is the only context
+    // that lives long enough to be worth asking.
+    crate::db::spawn_maintenance(pool.clone());
     let audit = AuditLogger::open(&config.audit, pool.clone()).unwrap_or(AuditLogger::Disabled);
     let cache_store = ToolCacheStore::new(pool).with_file_fallback();
     let mut server = ProxyServer::new(

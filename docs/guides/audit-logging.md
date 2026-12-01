@@ -159,8 +159,8 @@ Add an `audit` section to `~/.config/mcp/servers.json`:
 | `enabled` | `true` | Enable/disable audit logging |
 | `output` | unset (→ `file` for CLI, `file+stdout` for `serve --http`, `file+stderr` for `serve` stdio) | Output destination: `file` (ChronDB, queryable), `stdout`, `stderr` (JSON lines), `file+stdout`, `file+stderr` (ChronDB **and** JSON lines), or `none`. Internally `Option<AuditOutput>` — leaving it unset means "use the per-context default" (CLI safety vs serve visibility). Any explicit value (including `"file"`) bypasses the auto-promotion in `mcp serve`. |
 | `log_arguments` | `false` | Log tool call arguments (may contain PII) |
-| `path` | `~/.config/mcp/audit/data` | ChronDB data directory |
-| `index_path` | `~/.config/mcp/audit/index` | ChronDB index directory |
+| `path` | `~/.config/mcp/db/data`, or `~/.config/mcp/audit/data` on an older store (see [Storage](#storage)) | ChronDB data directory |
+| `index_path` | `~/.config/mcp/db/index`, or `~/.config/mcp/audit/index` on an older store | ChronDB index directory |
 
 ### Logging arguments
 
@@ -187,15 +187,90 @@ With this enabled, `mcp logs --json` will include the full arguments:
 
 ## Storage
 
-Audit data lives in `~/.config/mcp/audit/` by default:
+The store is shared with the proxy's tool cache and lives under the config
+directory:
 
 ```
-~/.config/mcp/audit/
+~/.config/mcp/db/
   data/     # ChronDB git-based document store
   index/    # Lucene search index
 ```
 
+The directory is resolved at startup rather than fixed (`src/config.rs`,
+`db_data_path`). `db/` wins when it exists. Otherwise `audit/` is used when it
+exists, which is the layout of any store created before the rename, so an
+existing install keeps writing where it always did. A fresh install with neither
+directory present gets `db/`. To find out which one applies, look at which
+directory exists:
+
+```bash
+ls -d ~/.config/mcp/db ~/.config/mcp/audit 2>/dev/null
+```
+
 Each entry is stored as a JSON document with key `audit:{timestamp_millis}-{uuid}`, which gives natural chronological ordering via prefix listing.
+
+### Repacking
+
+`mcp serve` keeps the store packed. It asks ChronDB a minute after startup and
+once an hour after that whether the repository has crossed Git's own `gc.auto`
+threshold, and repacks when it has. The question is cheap: ChronDB samples one
+of the 256 object fanout buckets rather than counting every object. The repack
+itself packs loose objects and deletes nothing.
+
+Every pass logs at info level, whether or not it repacked, so the log is where
+you check that the task is alive:
+
+```
+INFO store below the repack threshold stats={"gc_auto":6700,"loose_estimate":0,...}
+INFO store repacked stats={...,"needs_vacuum":true} result={...}
+```
+
+Sampling one bucket means a store with a few hundred loose objects spread across
+256 buckets answers `needs_vacuum` only on the passes that happen to sample a
+populated one. That is Git's own heuristic, and over hourly passes it keeps each
+repack small instead of timing them precisely.
+
+One-shot CLI commands do not do this. They exit in under a second, so the task
+only runs under `serve`, and a store written only by CLI commands still grows.
+
+A store that predates this, or one that grew while no `serve` was running, can
+hold hundreds of thousands of loose objects. ChronDB refuses to repack that
+automatically, because the first pass on a neglected store blocks for minutes
+(measured at 332 seconds on a 12 GB store) and reports `above-ceiling` instead.
+Repack it by hand, which loses nothing and does not expire reflogs:
+
+```bash
+du -sh ~/.config/mcp/db/data              # or audit/data, see above
+git -C ~/.config/mcp/db/data repack -A -d
+```
+
+To stop the growth rather than manage it, set `MCP_AUDIT_ENABLED=false`.
+
+### When the store will not open
+
+The proxy does not refuse to start over a store it cannot open. It logs the
+reason at error level and keeps serving, with the tool cache on its file
+fallback and audit reaching only the stream `MCP_AUDIT_OUTPUT` names:
+
+```
+ERROR audit store unavailable — serving without a persisted audit trail error="failed to open db: OpenFailed(...)"
+```
+
+`GET /health` carries the same fact for anything that polls rather than reads
+logs. `store` is `ok` when the store opened, `disabled` when audit writes
+nowhere that needs it, and `failed` here, which also turns the top-level
+`status` into `degraded`:
+
+```json
+{ "status": "degraded", "store": "failed" }
+```
+
+The response stays `200`, because a restart usually meets the same failure and
+restarting on a loop would take down a proxy that is still answering. `mcp logs`
+is the trap in this state: it returns the rows written before the failure, and
+an old row reads like a quiet period rather than a dead sink. Check `store`
+before trusting a gap. [Troubleshooting](../howto/troubleshooting.md#the-audit-trail-stops-growing-while-the-proxy-keeps-serving)
+covers the causes, the common one being two proxies sharing one store.
 
 ## Disabling audit logging
 

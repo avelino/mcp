@@ -278,20 +278,33 @@ Returns the proxy status as JSON:
   "backends_connected": 3,
   "active_clients": 5,
   "tools": 213,
+  "store": "ok",
   "version": "0.4.3"
 }
 ```
 
 | Field | Description |
 |-------|-------------|
-| `status` | Always `"ok"` |
+| `status` | `"ok"`, or `"degraded"` when `store` is `"failed"` |
 | `backends_configured` | Total servers in `servers.json` |
 | `backends_connected` | Backends currently running (others are idle-shutdown or not yet connected) |
 | `active_clients` | Number of SSE sessions currently registered |
 | `tools` | Total tools across all backends (including idle ones — tools are cached) |
+| `store` | `"ok"` when the audit store opened, `"disabled"` when audit writes nowhere that needs it, `"failed"` when the open failed |
 | `version` | `mcp` binary version |
 
 `backends_connected` should **not** grow with `active_clients` — that's the proxy doing its job (N clients sharing M backends). If they grow together, clients may be bypassing the proxy.
+
+A `store` of `"failed"` means the proxy is serving with no persisted audit trail
+and no tool cache, writing audit only to whatever stream `MCP_AUDIT_OUTPUT`
+names. The reason is logged at error level at startup, and deliberately kept out
+of this body, which is unauthenticated and would otherwise publish the store's
+filesystem paths.
+
+The response stays `200` while degraded, so the `mcp healthcheck` container probe
+still passes. Reopening the store needs a human: a restart alone usually hits the
+same failure, and restarting on a loop would take down a proxy that is still
+answering every request.
 
 #### Graceful shutdown
 

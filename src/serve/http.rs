@@ -42,6 +42,9 @@ struct AppState {
     reload: ReloadContext,
     sessions: SessionMap,
     shutdown: tokio::sync::watch::Receiver<bool>,
+    /// Whether the audit store opened, and if not, why. Fixed at boot: the
+    /// pool is never reopened, so a failure here lasts the whole process.
+    store: crate::db::StoreStatus,
 }
 
 /// Extract credentials from HTTP headers (only transport-aware code).
@@ -399,12 +402,23 @@ pub async fn run_http(
 
     let pool = if resolved_audit.writes_to_file() {
         crate::db::create_pool(&config.audit).unwrap_or_else(|e| {
-            tracing::warn!(error = format!("{e:#}"), "failed to create db pool");
-            Arc::new(crate::db::DbPool::disabled())
+            // Error, not warn: the proxy goes on serving with no audit trail
+            // and no tool cache, and a WARN in a log nobody tails is how that
+            // state survived six weeks unnoticed. `/health` reports it too.
+            let reason = format!("{e:#}");
+            tracing::error!(
+                error = %reason,
+                "audit store unavailable — serving without a persisted audit trail"
+            );
+            Arc::new(crate::db::DbPool::failed(reason))
         })
     } else {
         Arc::new(crate::db::DbPool::disabled())
     };
+    let store_status = pool.status().clone();
+    // Nothing else repacks the shared store, and `serve` is the only context
+    // that lives long enough to be worth asking.
+    crate::db::spawn_maintenance(pool.clone());
     let audit = AuditLogger::open(&config.audit, pool.clone()).unwrap_or(AuditLogger::Disabled);
     let cache_store = ToolCacheStore::new(pool).with_file_fallback();
     let mut server = ProxyServer::new(
@@ -431,6 +445,7 @@ pub async fn run_http(
         reload: reload_ctx,
         sessions: Arc::new(Mutex::new(HashMap::new())),
         shutdown: shutdown_rx,
+        store: store_status,
     };
 
     // OTel observable gauges. The closures hold `Weak` refs so they don't
@@ -723,12 +738,20 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         .filter(|s| matches!(s, BackendState::Connected { .. }))
         .count();
     let active_clients = state.sessions.lock().await.len();
+    // The reason a failed store carries names the store's paths, and this
+    // endpoint is unauthenticated. The reason stays in the log.
+    let store = match state.store {
+        crate::db::StoreStatus::Open => "ok",
+        crate::db::StoreStatus::Disabled => "disabled",
+        crate::db::StoreStatus::Failed(_) => "failed",
+    };
     let body = json!({
-        "status": "ok",
+        "status": if store == "failed" { "degraded" } else { "ok" },
         "backends_configured": proxy.configs.len(),
         "backends_connected": connected,
         "active_clients": active_clients,
         "tools": proxy.tools.len(),
+        "store": store,
         "version": env!("CARGO_PKG_VERSION"),
     });
     Json(body)
@@ -1154,6 +1177,9 @@ pub(super) fn test_router(
         reload,
         sessions: Arc::new(Mutex::new(HashMap::new())),
         shutdown,
+        // These tests drive the request path, not the store. `/health` is the
+        // only handler that reads this, and it has its own tests.
+        store: crate::db::StoreStatus::Disabled,
     };
     Router::new()
         .route("/health", get(health_handler))
@@ -1167,6 +1193,87 @@ pub(super) fn test_router(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `AppState` carrying nothing but the store status, which is all
+    /// `/health` reads to report it.
+    fn state_with_store(store: crate::db::StoreStatus) -> AppState {
+        let proxy = ProxyServer::new(
+            Arc::new(AuditLogger::Disabled),
+            HashMap::new(),
+            HashMap::new(),
+            ToolCacheStore::new(Arc::new(crate::db::DbPool::disabled())),
+        );
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        // The sender is dropped here on purpose: `/health` never reads the
+        // shutdown channel, and a closed one proves it.
+        AppState {
+            proxy: Arc::new(Mutex::new(proxy)),
+            auth: AuthSnapshot::new(Arc::new(crate::server_auth::NoAuth), None, Vec::new())
+                .shared(),
+            reload: ReloadContext::default(),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            shutdown: rx,
+            store,
+        }
+    }
+
+    async fn health_body(store: crate::db::StoreStatus) -> Value {
+        let resp = health_handler(State(state_with_store(store)))
+            .await
+            .into_response();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The failure this pins: the audit sink on one machine was dead for six
+    /// weeks while `/health` answered `ok`. A probe that cannot see a dead sink
+    /// is a probe that certifies it.
+    #[tokio::test]
+    async fn health_reports_a_failed_store_as_degraded() {
+        let body = health_body(crate::db::StoreStatus::Failed(
+            "failed to open db: OpenFailed(\"lock held\")".to_string(),
+        ))
+        .await;
+
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["store"], "failed");
+    }
+
+    /// A store an operator turned off is not a degradation, so it must not page
+    /// anyone. It still has to be visible, or the next operator reads a healthy
+    /// proxy as one that is auditing.
+    #[tokio::test]
+    async fn health_reports_a_disabled_store_without_degrading() {
+        let body = health_body(crate::db::StoreStatus::Disabled).await;
+
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["store"], "disabled");
+    }
+
+    #[tokio::test]
+    async fn health_reports_an_open_store_as_ok() {
+        let body = health_body(crate::db::StoreStatus::Open).await;
+
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["store"], "ok");
+    }
+
+    /// `/health` is unauthenticated, and the reason carries the store's
+    /// filesystem paths. It belongs in the log, not in a body anyone can GET.
+    #[tokio::test]
+    async fn health_does_not_leak_the_failure_reason() {
+        let body = health_body(crate::db::StoreStatus::Failed(
+            "failed to open db at /Users/someone/.config/mcp/audit/data".to_string(),
+        ))
+        .await;
+
+        assert!(
+            !body.to_string().contains("/Users/someone"),
+            "the store path reached an unauthenticated body: {body}"
+        );
+    }
 
     #[test]
     fn test_validate_bind_addr_loopback() {

@@ -271,6 +271,64 @@ Each client request has a hard timeout of 120 seconds (configurable via `MCP_PRO
 MCP_PROXY_REQUEST_TIMEOUT=300 mcp serve --http
 ```
 
+### Every backend reports a stale cache on each reload
+
+The tool cache stores one document per backend under the key
+`cache:tools:<backend>`. ChronDB before 0.3.0 resolved a document id by
+substring rather than by the whole id, so a read for any backend could return
+whichever `cache:tools:*` document came first in the store. The `config_hash` on
+that document never matched the backend being loaded, so every backend but one
+missed its cache and re-discovered on each reload. The symptom is a cache that
+never seems to warm up, with no error anywhere.
+
+`mcp` depends on ChronDB 0.3.0 or newer, where a read matches the whole id. If
+the symptom survives the upgrade, the native library on disk is almost certainly
+older than the dependency, because it is never refreshed automatically. Check
+which library is loaded and reinstall it as described in
+[Native library variables](../reference/environment-variables.md#native-library-variables).
+
+### The audit trail stops growing while the proxy keeps serving
+
+`mcp logs` returns rows but none newer than some point in the past, and
+`GET /health` answers:
+
+```json
+{ "status": "degraded", "store": "failed" }
+```
+
+The store failed to open at startup. The proxy keeps serving every request, the
+tool cache falls back to its file copy, and audit reaches only the stream
+`MCP_AUDIT_OUTPUT` names. Nothing is written to ChronDB. The reason is in the
+startup log, at error level:
+
+```
+ERROR audit store unavailable — serving without a persisted audit trail error="failed to open db: OpenFailed(...)"
+```
+
+The usual cause is two proxies sharing one store. ChronDB's index admits a single
+writer, so when two `mcp serve` processes resolve the same
+`MCP_AUDIT_PATH`/`MCP_AUDIT_INDEX_PATH`, one opens it and the other fails here.
+Check for a second process holding the store:
+
+```bash
+lsof +D ~/.config/mcp/db
+```
+
+Three ways out, in order of how much they give up:
+
+- Give each proxy its own store with `MCP_AUDIT_PATH` and
+  `MCP_AUDIT_INDEX_PATH`. Both keep a persisted trail, in separate stores.
+- Leave the store to one proxy and set `MCP_AUDIT_OUTPUT=stdout` on the other.
+  Its audit then lives in whatever collects its stdout, and it stops competing
+  for the lock.
+- Run one proxy.
+
+A stale `write.lock` left by a process killed with `SIGKILL` produces the same
+failure with nothing holding the store. Confirm `lsof` finds no owner, then
+remove the lock file and restart.
+
+On stdio there is no `/health`, so the error line is the only notice.
+
 ## Tool errors
 
 ### "tools/call failed: ..."

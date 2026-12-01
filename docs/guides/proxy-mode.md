@@ -117,6 +117,7 @@ curl -s http://127.0.0.1:7332/health | jq
   "backends_connected": 9,
   "active_clients": 5,
   "tools": 213,
+  "store": "ok",
   "version": "0.4.3"
 }
 ```
@@ -267,9 +268,15 @@ Returns the proxy status, including backend pool size and live client sessions:
   "backends_connected": 9,
   "active_clients": 5,
   "tools": 213,
+  "store": "ok",
   "version": "0.4.3"
 }
 ```
+
+`store` reports the audit store: `ok`, `disabled`, or `failed`. On `failed` the
+top-level `status` reads `degraded` and the proxy is serving with no persisted
+audit trail and no tool cache. See
+[`GET /health`](../reference/cli.md#health-check-get-health).
 
 `active_clients` is the number of SSE sessions currently registered. Combined with `backends_connected`, this is the metric that proves the proxy is doing its job: **N clients sharing M backends, not N × M processes**. If you ever see `backends_connected` grow proportionally to `active_clients`, something is wrong (clients should be hitting the proxy, not bypassing it to spawn their own backends).
 

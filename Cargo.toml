@@ -1,12 +1,11 @@
 [package]
 name = "mcp"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "CLI that turns MCP servers into terminal commands"
 authors = ["Thiago Avelino <avelinorun@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/avelino/mcp"
-homepage = "https://github.com/avelino/mcp"
 readme = "README.md"
 keywords = ["mcp", "model-context-protocol", "cli", "ai", "tools"]
 categories = ["command-line-utilities", "development-tools"]
@@ -37,7 +36,7 @@ console = "0.16"
 axum = "0.8"
 tokio-stream = "0.1"
 uuid = { version = "1", features = ["v4"] }
-chrondb = "0.2.3-dev.ed9ada3"
+chrondb = "0.3.0"
 chrono = { version = "0.4", features = ["serde"] }
 shell-words = "1"
 socket2 = { version = "0.6", features = ["all"] }

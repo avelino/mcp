@@ -315,6 +315,44 @@ The token has to resolve to an identity holding a role from [`serverAuth.adminRo
 
 Sending it over plain HTTP to a host that is not loopback is refused, because the token administers a proxy fronting every configured backend. Use `https`, or pass `--insecure` to accept the risk.
 
+## Native library variables
+
+The audit trail and the tool cache live in ChronDB, a Clojure engine compiled to
+a native library. The crate on crates.io ships Rust source only, so the build
+downloads a release archive from the matching ChronDB GitHub release (around
+30 MB compressed, 89 MB once extracted) and installs it under `~/.chrondb/lib/`.
+A build without network access needs that file in place beforehand.
+
+These two variables belong to the ChronDB binding rather than to `mcp`, and they
+are read both at build time and at startup.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CHRONDB_LIB_DIR` | `~/.chrondb/lib` | Directory holding the library: `libchrondb.dylib` on macOS, `libchrondb.so` on Linux, `chrondb.dll` on Windows. Checked ahead of the default, and used as the download target. |
+| `CHRONDB_SKIP_DOWNLOAD` | unset | Any value skips the download. The library has to be present already, or startup fails. |
+
+### The installed library is never refreshed
+
+The binding decides whether to download by checking only whether the file
+exists. It compares no version, no hash and no timestamp. Once
+`~/.chrondb/lib/libchrondb.dylib` is there it stays, so raising the `chrondb`
+dependency does not change the library that loads at runtime.
+
+To move to a new ChronDB version, delete the installed library, build again, and
+confirm by hash instead of by version number:
+
+```bash
+rm ~/.chrondb/lib/libchrondb.dylib
+cargo build
+shasum -a 256 ~/.chrondb/lib/libchrondb.dylib
+```
+
+An interrupted download leaves `~/.chrondb/lib/.tmp-extract-runtime/` behind,
+and the installer treats a library sitting at the root of that directory as the
+one to install. Delete the whole directory before rebuilding. Otherwise the next
+build reinstalls the old library and still prints
+`Library installed successfully!`.
+
 ## Config variables
 
 Environment variables referenced in `servers.json` with `${VAR_NAME}` syntax. These are user-defined and depend on which servers you've configured.
