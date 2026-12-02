@@ -207,9 +207,9 @@ dependencies = [
 
 [[package]]
 name = "chrondb"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4dd34f48670e323439ab7e77e4af8e185befd1f65c2cf9f6a320c04359af79c"
+checksum = "84cf12034198ee167b36fa4467127839bfb9d88e85aa51e02fac26300bb37ddc"
 dependencies = [
  "dirs",
  "flate2",
